@@ -51,7 +51,8 @@
 ## 4. Freshness contract
 
 - `fw doctor` reports: last-sync date · files dated after last sync · curated pointers to
-  missing files (this-wiki paths only; cross-repo pointers are out of jurisdiction).
+  missing files (this-wiki paths only; cross-repo pointers are out of jurisdiction) · knowledge
+  files fw could not read (§5).
 - Closed knowledge is stamped (`STATUS: SUPERSEDED by <path>` / `status: DONE`) — never deleted;
   the index tags it ⛔closed. Deletion is a Destructive-Op (enumerate→recover→destroy) surface.
 - `fw check` is the CI gate: exit 1 on index drift. Advisory locally, blocking in CI.
@@ -62,7 +63,8 @@
 |---|---|---|
 | AUTO block | regenerate (self-healing) | fail-safe by construction |
 | Curated region conflict | warn + stop | fail-closed to human (HITL) |
-| Corrupt/binary .md | lint flags, sync skips gracefully | degrade-to-advisory (content layer) |
+| Malformed frontmatter | lint flags, sync indexes the file without a description | degrade-to-advisory (content layer) |
+| .md fw cannot read (cannot open · not UTF-8 · NUL bytes, e.g. a UTF-16 export) | listed as `⚠not-read(<why>)` in the index and llms.txt; `sync` · `check` · `doctor` exit 1 while it remains | fail-visible, then fail-closed in CI — a document fw never read must not read as a document that says nothing; fw does not guess an encoding, the author fixes or removes the file |
 | INDEX.md destroyed | `fw sync --write` re-appends AUTO block; curated half restored from git | recoverable — wiki state is git + derivation, never only the file |
 
 ## 6. Dual-track positioning
@@ -76,3 +78,34 @@
 `tests/sim_concurrency.*` — N-writer concurrency + corruption-injection chamber (N up to 50,
 reps=3 at the top scale) is the product's permanent regression suite. A change to fw.py's
 merge/heal semantics MUST re-run it. Claims about robustness cite the sim report, not prose.
+
+## 8. Fact lines — source, disagreement, history
+
+A wiki built from several sources needs three things on the line itself, not only on the file:
+where a fact came from, where two sources disagree, and what a value was before it changed. The
+marks are uppercase ASCII keywords so one grammar serves a wiki in any language.
+
+| Mark | Form | `fw lint` reports when |
+|---|---|---|
+| source | `(src: <ref>)` or `(src: <ref> @ YYYY-MM-DD)` — `<ref>` is a wiki path, a URL or a document id | a page with `provenance: per-fact` in its frontmatter has a bullet line without one |
+| disagreement | `CONFLICT: <claim> (src: …) vs <claim> (src: …)` | the line carries fewer than two source tokens after `CONFLICT:` |
+| history | `WAS: <old value> UNTIL YYYY-MM-DD (src: <ref>)` | the `UNTIL` date or the source token is missing |
+
+- **Keep both sides.** Two sources that disagree get a `CONFLICT:` line, not a pick. Tag each side
+  with who stands behind it: a decision people wrote down, or an agent's reading of a document. A
+  written-down decision outranks a reading, and an empty search outranks nothing. A person settles
+  the line: they rewrite it as the current fact and keep the other value as a `WAS:` clause.
+- **Keep the old value.** A replaced value stays on the line as `WAS: … UNTIL <date> (src: …)` —
+  the line-level form of the file-level `STATUS: SUPERSEDED` stamp (§4).
+- **Absence is scoped.** An empty search names what it searched ("absent from <source>"); it never
+  claims the thing does not exist. Not measured is not zero.
+- **What fw checks and what it does not.** `fw lint` checks that each mark carries its parts
+  (present, typed, attributable). It does not decide which lines are facts (a page opts in with
+  `provenance: per-fact`), whether two values really disagree, or which side is right. Lint is
+  report-only; it counts open `CONFLICT:` lines so they stay visible. Fenced blocks and inline code
+  are skipped, so a page may quote the grammar.
+- **A source fw never read is not a silent source** (§5): an unreadable knowledge file is listed as
+  `⚠not-read` and blocks `fw check`; `bin/fw_normalize.py` exits 1 and names any input it skipped.
+
+Lanes: `tests/test_fact_marks_and_not_read.sh` (each positive lane has a control that must stay silent).
+
