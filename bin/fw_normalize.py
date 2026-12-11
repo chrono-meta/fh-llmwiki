@@ -93,6 +93,9 @@ def main():
         except (OSError, UnicodeDecodeError) as e:
             skipped.append((f, f"not read ({e.__class__.__name__})"))
             continue
+        if "\x00" in src:  # same rule as fw.py: NUL bytes mean this is not markdown text (e.g. UTF-16)
+            skipped.append((f, "not read (NUL bytes)"))
+            continue
         out = normalize(src, f)
         if out != src:
             f.write_text(out, encoding="utf-8"); changed += 1; print(f"normalized: {f}")

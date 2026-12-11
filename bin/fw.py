@@ -436,11 +436,14 @@ def regenerate(root: Path, write: bool, heal: bool = False) -> int:
 #   history        WAS: <old value> UNTIL YYYY-MM-DD (src: <ref>)        -- date and source required
 # The marks are uppercase ASCII keywords so the grammar is the same in every language a wiki is
 # written in. Inline code spans and fenced blocks are skipped, so a page may quote the grammar.
-_DATE = r"20\d{2}-\d{2}-\d{2}"
-SRC_TOKEN_RE = re.compile(r"\(src:\s*[^()\s][^()]*?(?:\s+@\s*(" + _DATE + r"))?\s*\)")
+_DATE = r"\d{4}-\d{2}-\d{2}"
+# <ref>: no parentheses, not starting with '@', and no free-standing " @ " inside it -- that is the
+# date separator, so "(src: ledger @ yesterday)" is a malformed token, not a ref with spaces.
+_REF = r"(?!@)(?:(?!\s@\s)[^()])+?"
+SRC_TOKEN_RE = re.compile(r"\(src:\s*" + _REF + r"(?:\s+@\s*(" + _DATE + r"))?\s*\)")
 FACT_CONFLICT_RE = re.compile(r"\bCONFLICT:")
 WAS_RE = re.compile(r"\bWAS:")
-WAS_FORM_RE = re.compile(r"WAS:\s*\S.*?\s+UNTIL\s+(" + _DATE + r")\s*\(src:\s*[^()\s][^()]*?"
+WAS_FORM_RE = re.compile(r"WAS:\s*\S.*?\s+UNTIL\s+(" + _DATE + r")\s*\(src:\s*" + _REF +
                          r"(?:\s+@\s*(" + _DATE + r"))?\s*\)")
 BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
 # Column 0 only (an indented line belongs to a block scalar, not a key); a trailing YAML comment is fine.
@@ -490,8 +493,10 @@ def lint_fact_lines(p: Path) -> tuple:
             stop = cs[i + 1].start() if i + 1 < len(cs) else len(ln)
             if len(_sources(ln[m.end():stop])) < 2:
                 issues.append(f"L{n}: conflict-needs-two-sources")
-        for w in WAS_RE.finditer(ln):
-            wm = WAS_FORM_RE.match(ln, w.start())
+        ws = list(WAS_RE.finditer(ln))
+        for i, w in enumerate(ws):
+            # each WAS must carry its own parts: a later clause on the line does not lend them
+            wm = WAS_FORM_RE.match(ln[:ws[i + 1].start()] if i + 1 < len(ws) else ln, w.start())
             if not (wm and _real_dates(wm.group(1), wm.group(2))):
                 issues.append(f"L{n}: was-needs-UNTIL-date-and-src")
         if per_fact and BULLET_RE.match(ln) and not _sources(ln):

@@ -104,6 +104,24 @@ EOF
 lint="$(cd "$d" && python3 "$FW" lint 2>&1)"
 _t "C7 control — provenance inside a block scalar does not opt in"      "no"  "$(_has "$lint" 'scalar_2026-12-06.md:L6')"
 
+# cross-family review R2 (codex)
+cat > "$d/facts/r2_2026-12-07.md" <<'EOF'
+---
+type: fact
+description: codex R2 cases
+provenance: per-fact
+---
+- an at-sign with no ref is not a source (src: @ 2026-01-05)
+- a date that is not a date is not a source (src: ledger @ yesterday)
+- WAS: 7; WAS: 8 UNTIL 2026-01-05 (src: x) and the fact itself (src: y)
+- renamed in the last century (src: registry) WAS: Old Name UNTIL 1999-12-31 (src: registry)
+EOF
+lint="$(cd "$d" && python3 "$FW" lint 2>&1)"
+_t "D1 (src: @ date) with no ref is not a source"                     "yes" "$(_has "$lint" 'r2_2026-12-07.md:L6: fact-without-src')"
+_t "D2 (src: ref @ not-a-date) is not a source"                       "yes" "$(_has "$lint" 'r2_2026-12-07.md:L7: fact-without-src')"
+_t "D3 a later WAS does not lend its UNTIL/src to an earlier one"     "yes" "$(_has "$lint" 'r2_2026-12-07.md:L8: was-needs-UNTIL-date-and-src')"
+_t "D4 control — a real date before 2000 is a valid UNTIL date"       "no"  "$(_has "$lint" 'r2_2026-12-07.md:L9:')"
+
 # ---------------------------------------------------------------- §5 not-read
 w=$(mktemp -d)
 ( cd "$w" && python3 "$FW" init >/dev/null 2>&1 )
@@ -145,6 +163,9 @@ printf 'plain\n' > "$n/knowledge/a.md"
 ( cd "$n" && python3 "$FWN" "$n/knowledge/a.md" >/dev/null 2>&1 ); _t "N0 control — normalize on an existing .md exits 0" "0" "$?"
 err="$(cd "$n" && python3 "$FWN" "$n/knowledge/a.md" "$n/knowledge/missing.md" 2>&1 >/dev/null)"; rc=$?
 _t "N1 normalize names a missing input and exits 1"                 "1yes" "${rc}$(_has "$err" 'skipped:')"
+printf 'a\0b\n' > "$n/knowledge/nul.md"
+err="$(cd "$n" && python3 "$FWN" "$n/knowledge/nul.md" 2>&1 >/dev/null)"; rc=$?
+_t "N2 normalize names an input holding NUL bytes and exits 1"      "1yes" "${rc}$(_has "$err" 'NUL')"
 
 rm -rf "$d" "$w" "$n"
 echo "── $pass passed · $fail failed"

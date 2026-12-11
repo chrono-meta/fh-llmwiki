@@ -103,7 +103,9 @@ marks are uppercase ASCII keywords so one grammar serves a wiki in any language.
   (present, typed, attributable). It does not decide which lines are facts (a page opts in with
   `provenance: per-fact`), whether two values really disagree, or which side is right. Lint is
   report-only; it counts open `CONFLICT:` lines so they stay visible. Fenced blocks and inline code
-  are skipped, so a page may quote the grammar.
+  are skipped, so a page may quote the grammar. Dates must be real calendar dates. Known limits of
+  the line scanner: a code span that runs across lines, or a fence indented four spaces, is read as
+  text; a `<ref>` cannot contain parentheses or a free-standing ` @ `.
 - **A source fw never read is not a silent source** (§5): an unreadable knowledge file is listed as
   `⚠not-read` and blocks `fw check`; `bin/fw_normalize.py` exits 1 and names any input it skipped.
 
