@@ -12,6 +12,7 @@
 #   R1  required line missing → flagged
 #   F1  forbidden token → flagged with the right line number
 #   P1  a --files path outside the wiki root is skipped (known pair with the same token inside)
+#   Q1 L1 D1 O1 U1  non-ASCII names · physical line numbers · config holes · doc outside wiki · unreadable file
 #   M1  procedure heading under entries/ → flagged; same heading outside entries/ → NOT flagged
 #   G1  rule whose doc is missing → [확인 필요] with the reason
 #   C1  malformed config → exit 2
@@ -93,6 +94,48 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'skipped ../outside.md: outsi
    && printf '%s' "$out" | grep -q 'notes/in.md:1 · F-hostname' && ! printf '%s' "$out" | grep -q '\] ../outside.md'; then
   ok "P1 path outside the wiki root skipped; same token inside still flagged"
 else bad "P1 outside path not skipped (rc=$rc): $out"; fi
+
+# Q1 non-ASCII file name from git diff (git C-quotes it without -z) is still reviewed
+d=$(mk q1); printf 'ACME-HOST-01\n' > "$d/notes/café.md"; ( cd "$d" && git add -A && git commit -qm c )
+out=$(rev "$d"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'notes/café.md:1 · F-hostname'; then
+  ok "Q1 non-ASCII file name reviewed"
+else bad "Q1 non-ASCII file name skipped (rc=$rc): $out"; fi
+
+# L1 line numbers are physical lines: U+2028 inside a line and CRLF endings do not shift them
+d=$(mk l1); printf 'ok\xe2\x80\xa8more\r\nsecond\r\nACME-HOST-01\r\n' > "$d/notes/l.md"; ( cd "$d" && git add -A && git commit -qm c )
+out=$(rev "$d"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'notes/l.md:3 · F-hostname · ACME-HOST-01 ·'; then
+  ok "L1 physical line number (U+2028, CRLF)"
+else bad "L1 line number wrong (rc=$rc): $out"; fi
+
+# D1 duplicate rule id and non-string token → exit 2 (config error, never a crash)
+d=$(mk d1); printf 'x\n' >> "$d/entries/a.md"; ( cd "$d" && git commit -qam c )
+printf '{"rules":[{"id":"x","kind":"required_line","glob":"**/*.md","pattern":"H","doc":"docs/rules.md"},{"id":"x","kind":"forbidden_tokens","glob":"**/*.md","tokens":["B"],"doc":"docs/rules.md"}]}' > "$d/.fw-review.json"
+out=$(rev "$d"); rc=$?
+printf '{"rules":[{"id":"t","kind":"forbidden_tokens","glob":"**/*.md","tokens":[null],"doc":"docs/rules.md"}]}' > "$d/.fw-review.json"
+out2=$(rev "$d"); rc2=$?
+if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'duplicate rule id' && [ "$rc2" -eq 2 ] && printf '%s' "$out2" | grep -q 'non-empty string'; then
+  ok "D1 duplicate id and non-string token → exit 2"
+else bad "D1 config holes (rc=$rc rc2=$rc2): $out / $out2"; fi
+
+# O1 a rule doc outside the wiki is not grounding (known pair: G1 is the missing-doc side)
+d=$(mk o1); printf '# outside rules\n' > "$TD/outside_rules.md"
+sed -i.bak 's#docs/rules.md#../outside_rules.md#g' "$d/.fw-review.json"; rm -f "$d/.fw-review.json.bak"
+printf 'ACME-HOST-01\n' > "$d/notes/n.md"; ( cd "$d" && git add -A && git commit -qm c )
+out=$(rev "$d"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[확인 필요\] notes/n.md:1' && ! printf '%s' "$out" | grep -q 'CANDIDATE'; then
+  ok "O1 rule doc outside the wiki → [확인 필요]"
+else bad "O1 outside doc treated as grounded (rc=$rc): $out"; fi
+
+# U1 an unreadable changed file is skipped with a line, exit 0 (skipped when running as root)
+if [ "$(id -u)" -ne 0 ]; then
+  d=$(mk u1); printf 'ACME-HOST-01\n' > "$d/notes/u.md"; ( cd "$d" && git add -A && git commit -qm c ); chmod 000 "$d/notes/u.md"
+  out=$(rev "$d"); rc=$?; chmod 644 "$d/notes/u.md"
+  if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'skipped notes/u.md: cannot read'; then
+    ok "U1 unreadable file skipped, exit 0"
+  else bad "U1 unreadable file (rc=$rc): $out"; fi
+fi
 
 # G1 doc missing → 확인 필요 + reason
 d=$(mk g1); sed -i.bak 's#docs/rules.md#docs/missing.md#g' "$d/.fw-review.json"; rm -f "$d/.fw-review.json.bak"

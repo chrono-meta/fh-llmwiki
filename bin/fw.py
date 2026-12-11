@@ -559,7 +559,7 @@ def load_review_rules(cfg_path: Path) -> list:
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, list):
         raise ReviewConfigError(f'{cfg_path.name}: top level must be an object with a "rules" list')
-    out = []
+    out, seen = [], set()
     for n, r in enumerate(rules):
         where = f"{cfg_path.name}: rules[{n}]"
         if not isinstance(r, dict):
@@ -567,6 +567,9 @@ def load_review_rules(cfg_path: Path) -> list:
         for key in ("id", "kind", "doc", "glob"):
             if not isinstance(r.get(key), str) or not r[key]:
                 raise ReviewConfigError(f'{where} needs a non-empty string "{key}"')
+        if r["id"] in seen:
+            raise ReviewConfigError(f'{where}: duplicate rule id {r["id"]!r}')
+        seen.add(r["id"])
         if r["kind"] not in REVIEW_KINDS:
             raise ReviewConfigError(f'{where} ({r["id"]}): unknown kind {r["kind"]!r} (known: {", ".join(REVIEW_KINDS)})')
         flags = re.I if r.get("ignore_case") else 0
@@ -583,12 +586,16 @@ def load_review_rules(cfg_path: Path) -> list:
                 toks, pats = r.get("tokens", []), r.get("patterns", [])
                 if not (isinstance(toks, list) and isinstance(pats, list)) or not (toks or pats):
                     raise ReviewConfigError(f'{where} ({r["id"]}): forbidden_tokens needs a non-empty "tokens" and/or "patterns" list')
-                r["_res"] = [re.compile(re.escape(str(t)), flags) for t in toks] + [re.compile(str(p), flags) for p in pats]
+                if not all(isinstance(x, str) and x for x in toks + pats):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): every "tokens"/"patterns" entry must be a non-empty string')
+                r["_res"] = [re.compile(re.escape(t), flags) for t in toks] + [re.compile(p, flags) for p in pats]
             else:
                 mk = r.get("markers")
                 if not isinstance(mk, list) or not mk:
                     raise ReviewConfigError(f'{where} ({r["id"]}): marker_in_path needs a non-empty "markers" list')
-                r["_res"] = [re.compile(str(m), flags) for m in mk]
+                if not all(isinstance(x, str) and x for x in mk):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): every "markers" entry must be a non-empty string')
+                r["_res"] = [re.compile(m, flags) for m in mk]
         except re.error as e:
             raise ReviewConfigError(f'{where} ({r["id"]}): bad regex ({e})')
         r["_glob"] = glob_to_re(r["glob"])
@@ -600,13 +607,23 @@ def review_changed_files(root: Path, base: str) -> list:
     import subprocess
     try:
         res = subprocess.run(
-            ["git", "diff", "--name-only", "--relative", "--diff-filter=d", f"{base}...HEAD"],
+            ["git", "diff", "-z", "--name-only", "--relative", "--diff-filter=d", f"{base}...HEAD"],
             cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     except OSError as e:
         raise ReviewConfigError(f"cannot run git ({e})")
     if res.returncode != 0:
         raise ReviewConfigError(f"git diff against {base!r} failed: {res.stderr.strip()} (use --base or --files)")
-    return [l for l in res.stdout.splitlines() if l]
+    return [l for l in res.stdout.split("\0") if l]  # -z: no C-quoting of non-ASCII names
+
+
+def review_lines(p: Path):
+    """Physical lines split on \n only, so line numbers match git and editors
+    (str.splitlines also breaks on U+2028, form feed, ...). None if unreadable."""
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return [l[:-1] if l.endswith("\r") else l for l in text.split("\n")]
 
 
 def review_scan(root: Path, rules: list, files: list) -> list:
@@ -620,7 +637,10 @@ def review_scan(root: Path, rules: list, files: list) -> list:
         except ValueError:
             print(f"[fw review] skipped {rel}: outside the wiki root", file=sys.stderr)
             continue
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = review_lines(p)
+        if lines is None:
+            print(f"[fw review] skipped {rel}: cannot read", file=sys.stderr)
+            continue
         for r in rules:
             if not r["_glob"].match(rel):
                 continue
@@ -644,15 +664,19 @@ def review_reground(root: Path, rules: list, f: dict) -> bool:
     """Re-read the file; keep the finding only if the line still carries the match."""
     byid = {r["id"]: r for r in rules}
     r = byid[f["rule"]]
-    try:
-        lines = (root / f["file"]).read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    lines = review_lines(root / f["file"])
+    if lines is None:
         return False
     if f["kind"] == "required_line":
         return not any(r["_res"][0].search(l) for l in lines[:r["_within"]])
     if f["line"] > len(lines):
         return False
-    return any(rx.search(lines[f["line"] - 1]) for rx in r["_res"])
+    for rx in r["_res"]:
+        m = rx.search(lines[f["line"] - 1])
+        if m:
+            f["text"] = m.group(0)[:60]  # report what the line holds now, not what the scan saw
+            return True
+    return False
 
 
 def cmd_review(root: Path, argv: list) -> int:
@@ -689,11 +713,17 @@ def cmd_review(root: Path, argv: list) -> int:
     kept = [f for f in found if review_reground(root, rules, f)]
     dropped = len(found) - len(kept)
     for f in kept:
-        if (root / f["doc"]).is_file():
+        doc = (root / f["doc"]).resolve()
+        try:
+            doc.relative_to(root.resolve())
+            inside = True
+        except ValueError:
+            inside = False
+        if inside and doc.is_file():
             f["label"] = "CANDIDATE"
         else:
             f["label"] = "확인 필요"
-            f["reason"] = f'rule doc {f["doc"]} does not exist in this repo, so the cited rule is not grounded'
+            f["reason"] = f'rule doc {f["doc"]} does not exist inside this wiki, so the cited rule is not grounded'
     kept.sort(key=lambda f: (f["file"], f["line"], f["rule"]))
     shown, capped = kept[:REVIEW_CAP], max(0, len(kept) - REVIEW_CAP)
     if as_json:
