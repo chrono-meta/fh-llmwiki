@@ -18,6 +18,7 @@ Subcommands:
   heal   [--write]   collapse conflict markers / duplicate AUTO blocks, then sync
   doctor             freshness + stale-pointer + closed-but-pointed report
   check              exit 1 if AUTO block differs from a fresh regeneration
+  review            list rule CANDIDATES in changed .md files (never blocks; rules in .fw-review.json)
 """
 
 # PEP 563 — evaluate annotations lazily, as strings. This file uses PEP 604 syntax
@@ -30,6 +31,7 @@ Subcommands:
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import platform
 import re
@@ -502,13 +504,247 @@ Subcommands
   lint               check frontmatter (type + description required)
   doctor             report wiki health
   check              exit non-zero if the AUTO block is stale
-  init               create INDEX.md + AGENTS.md block + signals/ in the CURRENT directory
+  review [--base REF] [--files F...] [--json]
+                     candidate findings from .fw-review.json rules (exit 0; 2 = config error)
+  init              create INDEX.md + AGENTS.md block + signals/ in the CURRENT directory
 
 Flags
   --write            persist changes (without it, sync/heal are read-only)
   -h, --help         show this and exit WITHOUT doing anything
 
 Run inside a wiki (a directory with INDEX.md, or below one); `init` creates one."""
+
+
+# ---------------------------------------------------------------- review
+# `fw review` — stage 1 of a PR content-rule checker. Deterministic only: it lists CANDIDATES
+# for a human or a later stage to judge. It never blocks (exit 0 unless the config is broken).
+# The rules live in the wiki's own `.fw-review.json`, so a private wiki keeps its private token
+# lists in its own repo while this engine stays public.
+REVIEW_CONFIG = ".fw-review.json"
+REVIEW_CAP = 20
+REVIEW_KINDS = ("required_line", "forbidden_tokens", "marker_in_path")
+
+
+class ReviewConfigError(Exception):
+    pass
+
+
+def glob_to_re(glob: str):
+    """`**/` = any dirs (or none), `**` = anything, `*` = within one segment, `?` = one char."""
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def load_review_rules(cfg_path: Path) -> list:
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as e:
+        raise ReviewConfigError(f"{cfg_path.name}: cannot parse JSON ({e})")
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list):
+        raise ReviewConfigError(f'{cfg_path.name}: top level must be an object with a "rules" list')
+    out, seen = [], set()
+    for n, r in enumerate(rules):
+        where = f"{cfg_path.name}: rules[{n}]"
+        if not isinstance(r, dict):
+            raise ReviewConfigError(f"{where} is not an object")
+        for key in ("id", "kind", "doc", "glob"):
+            if not isinstance(r.get(key), str) or not r[key]:
+                raise ReviewConfigError(f'{where} needs a non-empty string "{key}"')
+        if r["id"] in seen:
+            raise ReviewConfigError(f'{where}: duplicate rule id {r["id"]!r}')
+        seen.add(r["id"])
+        if r["kind"] not in REVIEW_KINDS:
+            raise ReviewConfigError(f'{where} ({r["id"]}): unknown kind {r["kind"]!r} (known: {", ".join(REVIEW_KINDS)})')
+        flags = re.I if r.get("ignore_case") else 0
+        try:
+            if r["kind"] == "required_line":
+                if not isinstance(r.get("pattern"), str):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): required_line needs a string "pattern"')
+                within = r.get("within", 10)
+                if not isinstance(within, int) or isinstance(within, bool) or within < 1:
+                    raise ReviewConfigError(f'{where} ({r["id"]}): "within" must be a positive integer')
+                r["_res"] = [re.compile(r["pattern"], flags)]
+                r["_within"] = within
+            elif r["kind"] == "forbidden_tokens":
+                toks, pats = r.get("tokens", []), r.get("patterns", [])
+                if not (isinstance(toks, list) and isinstance(pats, list)) or not (toks or pats):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): forbidden_tokens needs a non-empty "tokens" and/or "patterns" list')
+                if not all(isinstance(x, str) and x for x in toks + pats):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): every "tokens"/"patterns" entry must be a non-empty string')
+                r["_res"] = [re.compile(re.escape(t), flags) for t in toks] + [re.compile(p, flags) for p in pats]
+            else:
+                mk = r.get("markers")
+                if not isinstance(mk, list) or not mk:
+                    raise ReviewConfigError(f'{where} ({r["id"]}): marker_in_path needs a non-empty "markers" list')
+                if not all(isinstance(x, str) and x for x in mk):
+                    raise ReviewConfigError(f'{where} ({r["id"]}): every "markers" entry must be a non-empty string')
+                r["_res"] = [re.compile(m, flags) for m in mk]
+        except re.error as e:
+            raise ReviewConfigError(f'{where} ({r["id"]}): bad regex ({e})')
+        r["_glob"] = glob_to_re(r["glob"])
+        out.append(r)
+    return out
+
+
+def review_changed_files(root: Path, base: str) -> list:
+    import subprocess
+    try:
+        res = subprocess.run(
+            ["git", "diff", "-z", "--name-only", "--relative", "--diff-filter=d", f"{base}...HEAD"],
+            cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # bytes: names may hold \r
+    except OSError as e:
+        raise ReviewConfigError(f"cannot run git ({e})")
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise ReviewConfigError(f"git diff against {base!r} failed: {err} (use --base or --files)")
+    names = res.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    return [l for l in names if l]  # -z: no C-quoting of non-ASCII names
+
+
+def review_lines(p: Path):
+    """Physical lines split on \n only, so line numbers match git and editors
+    (str.splitlines also breaks on U+2028, form feed, ...). None if unreadable."""
+    try:
+        text = p.read_bytes().decode("utf-8", errors="replace")  # bytes: no newline translation of a bare \r
+    except OSError:
+        return None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # a final newline ends the last line; it does not start a new one
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
+
+
+def review_scan(root: Path, rules: list, files: list) -> list:
+    found = []
+    for rel in files:
+        p = root / rel
+        if not rel.endswith(".md") or not p.is_file():
+            continue
+        try:  # a path outside the wiki (`../x.md`, absolute) is never read
+            p.resolve().relative_to(root.resolve())
+        except ValueError:
+            print(f"[fw review] skipped {rel}: outside the wiki root", file=sys.stderr)
+            continue
+        lines = review_lines(p)
+        if lines is None:
+            print(f"[fw review] skipped {rel}: cannot read", file=sys.stderr)
+            continue
+        for r in rules:
+            if not r["_glob"].match(rel):
+                continue
+            if r["kind"] == "required_line":
+                head = lines[:r["_within"]]
+                if not any(r["_res"][0].search(l) for l in head):
+                    found.append({"file": rel, "line": 1, "rule": r["id"], "kind": r["kind"], "doc": r["doc"],
+                                  "text": f'(no line matching {r["pattern"]} in first {r["_within"]} lines)'})
+                continue
+            for n, l in enumerate(lines, 1):
+                for rx in r["_res"]:
+                    m = rx.search(l)
+                    if m:
+                        found.append({"file": rel, "line": n, "rule": r["id"], "kind": r["kind"], "doc": r["doc"],
+                                      "text": m.group(0)[:60]})
+                        break
+    return found
+
+
+def review_reground(root: Path, rules: list, f: dict) -> bool:
+    """Re-read the file; keep the finding only if the line still carries the match."""
+    byid = {r["id"]: r for r in rules}
+    r = byid[f["rule"]]
+    lines = review_lines(root / f["file"])
+    if lines is None:
+        return False
+    if f["kind"] == "required_line":
+        return not any(r["_res"][0].search(l) for l in lines[:r["_within"]])
+    if f["line"] > len(lines):
+        return False
+    for rx in r["_res"]:
+        m = rx.search(lines[f["line"] - 1])
+        if m:
+            f["text"] = m.group(0)[:60]  # report what the line holds now, not what the scan saw
+            return True
+    return False
+
+
+def cmd_review(root: Path, argv: list) -> int:
+    base, files, as_json, i = "origin/main", None, False, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--base" and i + 1 < len(argv):
+            base = argv[i + 1]
+            i += 2
+        elif a == "--files":
+            files = []
+            i += 1
+            while i < len(argv) and not argv[i].startswith("--"):
+                files.append(argv[i])
+                i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        else:
+            print(f"[fw review] unknown or incomplete argument {a!r}", file=sys.stderr)
+            return 2
+    cfg = root / REVIEW_CONFIG
+    if not cfg.is_file():
+        print(f"[fw review] no {REVIEW_CONFIG} — nothing to check")
+        return 0
+    try:
+        rules = load_review_rules(cfg)
+        if files is None:
+            files = review_changed_files(root, base)
+    except ReviewConfigError as e:
+        print(f"[fw review] config error: {e}", file=sys.stderr)
+        return 2
+    found = review_scan(root, rules, files)
+    kept = [f for f in found if review_reground(root, rules, f)]
+    dropped = len(found) - len(kept)
+    for f in kept:
+        doc = (root / f["doc"]).resolve()
+        try:
+            doc.relative_to(root.resolve())
+            inside = True
+        except ValueError:
+            inside = False
+        if inside and doc.is_file():
+            f["label"] = "CANDIDATE"
+        else:
+            f["label"] = "확인 필요"
+            f["reason"] = f'rule doc {f["doc"]} does not exist inside this wiki, so the cited rule is not grounded'
+    kept.sort(key=lambda f: (f["file"], f["line"], f["rule"]))
+    shown, capped = kept[:REVIEW_CAP], max(0, len(kept) - REVIEW_CAP)
+    if as_json:
+        print(json.dumps({"findings": shown, "dropped_regrounding": dropped, "capped": capped},
+                         ensure_ascii=False, indent=2))
+        return 0
+    print(f"[fw review] {len(kept)} finding(s) in {len(files)} changed file(s)")
+    for f in shown:
+        print(f'[{f["label"]}] {f["file"]}:{f["line"]} · {f["rule"]} · {f["text"]} · {f["doc"]}')
+        if "reason" in f:
+            print(f'    reason: {f["reason"]}')
+    if capped:
+        print(f"{capped} more not shown")
+    if dropped:
+        print(f"[fw review] {dropped} finding(s) dropped: line no longer contains the match")
+    return 0
 
 
 def main():
@@ -537,8 +773,10 @@ def main():
         sys.exit(cmd_doctor(root))
     elif cmd == "check":
         sys.exit(cmd_check(root))
+    elif cmd == "review":
+        sys.exit(cmd_review(root, args[1:]))
     else:
-        sys.exit(f"fw: unknown subcommand {cmd!r} (sync|lint|heal|doctor|check)")
+        sys.exit(f"fw: unknown subcommand {cmd!r} (sync|lint|heal|doctor|check|review)")
 
 
 if __name__ == "__main__":

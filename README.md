@@ -108,6 +108,28 @@ fw sync --write
 | `lint` | frontmatter report | report-only, never rewrites |
 | `doctor` | freshness + stale-pointer report | advisory |
 | `check` | index-drift gate | exit 1 on drift (CI-blocking) |
+| `review` | rule candidates in a PR's changed `.md` files | never blocks (exit 2 = bad config) |
+
+### `fw review` — candidate findings for a PR
+
+```sh
+python3 bin/fw.py review [--base <git-ref>] [--files f1 f2 ...] [--json]
+```
+
+Lists content-rule *candidates* in the `.md` files a PR changed (`git diff --name-only <base>...HEAD`,
+default base `origin/main`, or the files given with `--files`). It is deterministic, uses no model,
+and never blocks: exit 0 whenever it ran, exit 2 only for a broken config. The rules live in the
+wiki's own `.fw-review.json` (see [`examples/fw-review.example.json`](examples/fw-review.example.json)),
+so a private wiki keeps its private token lists in its own repo while the engine stays public.
+Without that file it prints `nothing to check` and exits 0.
+
+Three rule kinds, each with an `id` and a `doc` (the rule document it cites): `required_line`
+(matching files need a line matching a regex within their first N lines), `forbidden_tokens`
+(literal `tokens` and/or regex `patterns` that must not appear), `marker_in_path` (files under a
+folder glob must not contain procedure or prompt markers). Each finding is
+`[CANDIDATE] file:line · rule id · matched text · doc`. If the cited `doc` does not exist the finding
+is downgraded to `[확인 필요]` with the reason. Every finding's line is re-read before printing
+(drops are counted), and output is capped at 20 with `N more not shown`.
 
 ## Several wikis — company, org, project, person
 

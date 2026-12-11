@@ -1,0 +1,28 @@
+{
+  "rules": [
+    {
+      "id": "R-provenance",
+      "kind": "required_line",
+      "glob": "**/_index.md",
+      "pattern": "^Context:",
+      "within": 5,
+      "doc": "docs/rules/provenance.md"
+    },
+    {
+      "id": "F-private-tokens",
+      "kind": "forbidden_tokens",
+      "glob": "**/*.md",
+      "tokens": ["ACME-HOST-01", "Project Example"],
+      "patterns": ["Jane Example"],
+      "ignore_case": true,
+      "doc": "docs/rules/no-private-tokens.md"
+    },
+    {
+      "id": "M-procedure-in-entries",
+      "kind": "marker_in_path",
+      "glob": "**/entries/**",
+      "markers": ["^#+ *(Procedure|Prompt)", "^You are"],
+      "doc": "docs/rules/entries-are-facts.md"
+    }
+  ]
+}
