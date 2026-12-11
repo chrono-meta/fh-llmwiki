@@ -137,6 +137,21 @@ if [ "$(id -u)" -ne 0 ]; then
   else bad "U1 unreadable file (rc=$rc): $out"; fi
 fi
 
+# L2 a bare \r is not a line break (git counts \n only), and a final newline adds no empty line
+d=$(mk l2); printf 'ok\rBAD\n' > "$d/notes/r.md"; printf 'ok\n' > "$d/notes/e.md"; ( cd "$d" && git add -A && git commit -qm c )
+printf '{"rules":[{"id":"B","kind":"forbidden_tokens","glob":"notes/r.md","tokens":["BAD"],"doc":"docs/rules.md"},{"id":"E","kind":"forbidden_tokens","glob":"notes/e.md","patterns":["^$"],"doc":"docs/rules.md"}]}' > "$d/.fw-review.json"
+out=$(rev "$d"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'notes/r.md:1 · B' && ! printf '%s' "$out" | grep -q 'notes/e.md'; then
+  ok "L2 bare CR keeps line 1; no phantom line after the final newline"
+else bad "L2 line splitting (rc=$rc): $out"; fi
+
+# Q2 a file name holding a CR is still reviewed
+d=$(mk q2); printf 'ACME-HOST-01\n' > "$d/notes/a"$'\r'"b.md"; ( cd "$d" && git add -A && git commit -qm c )
+out=$(rev "$d"); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'F-hostname'; then
+  ok "Q2 file name with CR reviewed"
+else bad "Q2 file name with CR skipped (rc=$rc): $out"; fi
+
 # G1 doc missing → 확인 필요 + reason
 d=$(mk g1); sed -i.bak 's#docs/rules.md#docs/missing.md#g' "$d/.fw-review.json"; rm -f "$d/.fw-review.json.bak"
 printf 'ACME-HOST-01\n' > "$d/notes/n.md"; ( cd "$d" && git add -A && git commit -qm c )

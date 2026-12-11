@@ -608,22 +608,27 @@ def review_changed_files(root: Path, base: str) -> list:
     try:
         res = subprocess.run(
             ["git", "diff", "-z", "--name-only", "--relative", "--diff-filter=d", f"{base}...HEAD"],
-            cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # bytes: names may hold \r
     except OSError as e:
         raise ReviewConfigError(f"cannot run git ({e})")
     if res.returncode != 0:
-        raise ReviewConfigError(f"git diff against {base!r} failed: {res.stderr.strip()} (use --base or --files)")
-    return [l for l in res.stdout.split("\0") if l]  # -z: no C-quoting of non-ASCII names
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise ReviewConfigError(f"git diff against {base!r} failed: {err} (use --base or --files)")
+    names = res.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    return [l for l in names if l]  # -z: no C-quoting of non-ASCII names
 
 
 def review_lines(p: Path):
     """Physical lines split on \n only, so line numbers match git and editors
     (str.splitlines also breaks on U+2028, form feed, ...). None if unreadable."""
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = p.read_bytes().decode("utf-8", errors="replace")  # bytes: no newline translation of a bare \r
     except OSError:
         return None
-    return [l[:-1] if l.endswith("\r") else l for l in text.split("\n")]
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # a final newline ends the last line; it does not start a new one
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
 
 
 def review_scan(root: Path, rules: list, files: list) -> list:
