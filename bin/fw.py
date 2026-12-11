@@ -615,6 +615,11 @@ def review_scan(root: Path, rules: list, files: list) -> list:
         p = root / rel
         if not rel.endswith(".md") or not p.is_file():
             continue
+        try:  # a path outside the wiki (`../x.md`, absolute) is never read
+            p.resolve().relative_to(root.resolve())
+        except ValueError:
+            print(f"[fw review] skipped {rel}: outside the wiki root", file=sys.stderr)
+            continue
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         for r in rules:
             if not r["_glob"].match(rel):

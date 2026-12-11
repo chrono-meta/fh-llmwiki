@@ -11,6 +11,7 @@
 #   N1  clean change → 0 findings, exit 0 (control)
 #   R1  required line missing → flagged
 #   F1  forbidden token → flagged with the right line number
+#   P1  a --files path outside the wiki root is skipped (known pair with the same token inside)
 #   M1  procedure heading under entries/ → flagged; same heading outside entries/ → NOT flagged
 #   G1  rule whose doc is missing → [확인 필요] with the reason
 #   C1  malformed config → exit 2
@@ -84,6 +85,14 @@ out=$(rev "$d"); rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'entries/b.md:3 · M-procedure' && ! printf '%s' "$out" | grep -q 'notes/p.md'; then
   ok "M1 procedure heading flagged under entries/, not outside (known pair)"
 else bad "M1 known pair wrong (rc=$rc): $out"; fi
+
+# P1 a --files path outside the wiki root is skipped, never read (known pair: the same token inside is flagged)
+d=$(mk p1); printf 'ACME-HOST-01\n' > "$TD/outside.md"; printf 'ACME-HOST-01\n' > "$d/notes/in.md"
+out=$(rev "$d" --files ../outside.md notes/in.md); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'skipped ../outside.md: outside the wiki root' \
+   && printf '%s' "$out" | grep -q 'notes/in.md:1 · F-hostname' && ! printf '%s' "$out" | grep -q '\] ../outside.md'; then
+  ok "P1 path outside the wiki root skipped; same token inside still flagged"
+else bad "P1 outside path not skipped (rc=$rc): $out"; fi
 
 # G1 doc missing → 확인 필요 + reason
 d=$(mk g1); sed -i.bak 's#docs/rules.md#docs/missing.md#g' "$d/.fw-review.json"; rm -f "$d/.fw-review.json.bak"
