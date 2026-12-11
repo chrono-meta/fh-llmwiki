@@ -29,7 +29,9 @@ Subcommands:
 # runner — the canonical repo had the narrowest compatibility range of the three.
 from __future__ import annotations
 
+import difflib
 import os
+import platform
 import re
 import sys
 from datetime import date
@@ -87,6 +89,9 @@ def sections(root: Path):
     return out
 
 
+MTIME_DATED: set = set()  # files whose date fell back to mtime during this run
+
+
 def file_date(p: Path) -> str:
     m = DATE_RE.search(p.name)
     if m:
@@ -102,6 +107,9 @@ def file_date(p: Path) -> str:
     d = frontmatter_date(p)
     if d:
         return d
+    # Reaching here means the date comes from mtime, which differs between a local tree and a
+    # fresh CI checkout. `fw check` names these files when it reports DRIFT.
+    MTIME_DATED.add(p)
     try:
         return date.fromtimestamp(p.stat().st_mtime).isoformat()
     except OSError:
@@ -223,7 +231,10 @@ def collect(root: Path, section: str):
     # closed note did not merely sort high — it CONSUMED one of the visible slots and pushed a live
     # note out of the derived index entirely. A reader then sees a superseded item and never learns
     # the live one exists. Closing knowledge must not cost the index a slot.
-    files.sort(key=lambda p: (0 if is_superseded(p) else 1, file_date(p), p.name), reverse=True)
+    # str(p) is the last tie-break: two files with the same date and the same name in different
+    # folders otherwise keep whatever order rglob returned, which differs between filesystems
+    # (2026-12-11: a downstream wiki hit this as a CI-only DRIFT three times).
+    files.sort(key=lambda p: (0 if is_superseded(p) else 1, file_date(p), p.name, str(p)), reverse=True)
     return files
 
 
@@ -411,6 +422,20 @@ def cmd_check(root: Path) -> int:
         return re.sub(r"Last sync: \d{4}-\d{2}-\d{2}", "", s or "")
     if norm(auto) != norm(fresh):
         print("[fw check] DRIFT — AUTO block does not match regeneration (run fw sync --write)")
+        # Say what differs: a bare DRIFT left a CI-only failure with no clue.
+        diff = list(difflib.unified_diff(norm(auto).splitlines(), norm(fresh).splitlines(),
+                                         "committed", "regenerated", lineterm="", n=1))
+        print(f"[fw check] python {platform.python_version()} · {len(diff)} diff line(s)"
+              f"{' (first 80 shown)' if len(diff) > 80 else ''}:")
+        for ln in diff[:80]:
+            print(f"  {ln}")
+        root_s = str(root)
+        mtime_files = sorted(str(p).replace(root_s + os.sep, "", 1) for p in MTIME_DATED)
+        if mtime_files:
+            print(f"[fw check] {len(mtime_files)} file(s) dated by mtime (no date in name, folder or "
+                  f"frontmatter) — mtime differs between clones, add a date to fix:")
+            for f in mtime_files[:20]:
+                print(f"  {f}")
         return 1
     print("[fw check] clean")
     return 0

@@ -109,7 +109,9 @@ rm -f "$TD/notes/incident_2026-12-30.md"
 # fw.py spells it `status:\s*(DONE|RESOLVED)`. Measured equivalent over 12 known cases
 # (2026-07-29, with a live control), so hashing it would fail on a benign textual difference and
 # train the override reflex.
-CANON_PRED_SHA="1c5ef8295b16ebd7"
+# 2026-12-11: the predicate gained `str(p)` as the last sort key (full-path tie-break), so the
+# canon moved from 1c5ef8295b16ebd7. All four family copies were moved together.
+CANON_PRED_SHA="86bd0536b2910079"
 _sha16() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | cut -c1-16; }
 _pred() {
   sed -n -e '/^SUPERSEDED_RE = /p' \
