@@ -34,6 +34,7 @@ provenance: per-fact
 ---
 - Offer price is 44 per share (src: amendment-2 @ 2024-05-13) — WAS: 42 UNTIL 2024-05-13 (src: merger-agreement @ 2024-03-01)
 - Closing is expected in Q4
+- The filing index lives on a URL with an at-sign (src: https://example.org/@filings/index @ 2024-05-13)
 EOF
 cat > "$d/facts/ebitda_2026-12-02.md" <<'EOF'
 ---
@@ -66,6 +67,43 @@ _t "F9 open CONFLICT lines are counted (2 real, fenced ones not)"   "yes" "$(_ha
 _t "F10 fact-line issues counted: 3 in 2 files"                     "yes" "$(_has "$lint" 'fact-line issues: 3 in 2 file(s)')"
 ( cd "$d" && python3 "$FW" lint >/dev/null 2>&1 ); _t "F11 lint stays report-only (exit 0)" "0" "$?"
 
+# cross-family review R1 (codex) — each case is the reviewer's own failing input, with its control
+cat > "$d/facts/edge_2026-12-05.md" <<'EOF'
+---
+type: fact
+description: codex R1 cases
+provenance: per-fact # every bullet needs a source
+---
+- impossible date (src: ledger @ 2026-02-31)
+- a URL with an at-sign is a fine ref (src: https://example.org/@team/post @ 2026-01-05)
+- WAS: 7 UNTIL 2026-99-01 (src: proxy) and the next clause is fine (src: proxy)
+- CONFLICT: a (src: x) vs b (src: y); CONFLICT: c vs d
+- this one has no source at all
+````
+```
+CONFLICT: inside a four-backtick fence
+````
+Inline ``CONFLICT: a ` b`` is code too.
+EOF
+lint="$(cd "$d" && python3 "$FW" lint 2>&1)"
+_t "C1 an impossible calendar date in (src: … @ date) is not a source"  "yes" "$(_has "$lint" 'edge_2026-12-05.md:L6: fact-without-src')"
+_t "C2 control — a URL ref containing @ is a source"                    "no"  "$(_has "$lint" 'edge_2026-12-05.md:L7:')"
+_t "C2b control — same on a page that plainly opted in"                "no"  "$(_has "$lint" 'price_2026-12-01.md:L8:')"
+_t "C3 WAS with an impossible UNTIL date is reported"                   "yes" "$(_has "$lint" 'edge_2026-12-05.md:L8: was-needs-UNTIL-date-and-src')"
+_t "C4 the second CONFLICT on a line is checked on its own"             "yes" "$(_has "$lint" 'edge_2026-12-05.md:L9: conflict-needs-two-sources')"
+_t "C5 opt-in with a trailing YAML comment still opts in"              "yes" "$(_has "$lint" 'edge_2026-12-05.md:L10: fact-without-src')"
+_t "C6 control — four-backtick fence and double-backtick span are code" "nono" "$(_has "$lint" 'edge_2026-12-05.md:L13')$(_has "$lint" 'edge_2026-12-05.md:L15')"
+cat > "$d/facts/scalar_2026-12-06.md" <<'EOF'
+---
+type: fact
+description: |
+  provenance: per-fact
+---
+- an indented provenance line belongs to the description, so this page did not opt in
+EOF
+lint="$(cd "$d" && python3 "$FW" lint 2>&1)"
+_t "C7 control — provenance inside a block scalar does not opt in"      "no"  "$(_has "$lint" 'scalar_2026-12-06.md:L6')"
+
 # ---------------------------------------------------------------- §5 not-read
 w=$(mktemp -d)
 ( cd "$w" && python3 "$FW" init >/dev/null 2>&1 )
@@ -87,11 +125,19 @@ _t "R5 index lists the dangling link as ⚠not-read"                  "yes" "$(_
 _t "R5b index lists a UTF-16 export (NUL bytes) as ⚠not-read"     "yes" "$(_has "$idx" 'utf16_2026-12-04.md) (2026-12-04) ⚠not-read(undecodable)')"
 _t "R6 control — the readable UTF-8 file is not marked"             "no"  "$(_has "$(grep 'ok_2026-12-01' "$w/INDEX.md")" 'not-read')"
 _t "R7 llms.txt (the agent-read surface) carries it too"            "yes" "$(_has "$(cat "$w/llms.txt")" '[not-read: undecodable]')"
+# R1 (codex): the index shows the newest FW_PER_SECTION (default 5) per section; an OLD not-read file
+# must not fall off that cut, or the gap vanishes from the very page readers open first.
+mkdir -p "$w/old"
+for i in 1 2 3 4 5 6; do printf -- '---\ntype: note\ndescription: fresh %s\n---\n' "$i" > "$w/old/fresh_2026-12-1${i}.md"; done
+printf -- '---\ntype: note\ndescription: caf\xe9\n---\n' > "$w/old/ancient_2020-01-01.md"
+( cd "$w" && python3 "$FW" sync --write >/dev/null 2>&1 )
+_t "R5c an old not-read file stays listed past the recency cut"        "yesyes" "$(_has "$(cat "$w/INDEX.md")" 'ancient_2020-01-01.md) (2020-01-01) ⚠not-read')$(_has "$(cat "$w/llms.txt")" 'ancient_2020-01-01')"
+_t "R5d control — the oldest readable file still falls off the cut"   "no"  "$(_has "$(cat "$w/INDEX.md")" 'fresh_2026-12-11')"
 out="$(cd "$w" && python3 "$FW" check 2>&1)"; rc=$?
 _t "R8 check exits 1 although the block matches its regeneration"   "1yes" "${rc}$(_has "$out" 'NOT READ')"
 ( cd "$w" && python3 "$FW" doctor >/dev/null 2>&1 ); _t "R9 doctor exits 1" "1" "$?"
 lint="$(cd "$w" && python3 "$FW" lint 2>&1)"
-_t "R10 lint counts not-read, not no-frontmatter"                   "yesyes" "$(_has "$lint" 'not-read: 3')$(_has "$lint" 'no-frontmatter: 0')"
+_t "R10 lint counts not-read, not no-frontmatter"                   "yesyes" "$(_has "$lint" 'not-read: 4')$(_has "$lint" 'no-frontmatter: 0')"
 
 # ---------------------------------------------------------------- normalize: a named input is never silently skipped
 n=$(mktemp -d); mkdir -p "$n/knowledge"

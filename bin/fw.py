@@ -174,6 +174,12 @@ def not_read_files(root: Path) -> list:
     return [(p, read_problem(p)) for s in sections(root) for p in collect(root, s) if read_problem(p)]
 
 
+def visible(files: list) -> list:
+    """The PER_SECTION newest, plus every not-read file beyond them. A not-read file that fell off
+    the recency cut would vanish from the index -- the very silence this rule exists to prevent."""
+    return files[:PER_SECTION] + [p for p in files[PER_SECTION:] if read_problem(p)]
+
+
 def report_not_read(root: Path, tag: str, items: list) -> None:
     print(f"[{tag}] {len(items)} file(s) NOT READ -- listed as ⚠not-read, never as an ordinary entry; "
           f"fix or remove them (fw does not guess an encoding):")
@@ -294,7 +300,7 @@ def build_block(root: Path) -> str:
         if not files:
             continue
         out.append(f"\n### {section}/ — latest {min(PER_SECTION, len(files))} of {len(files)}")
-        for p in files[:PER_SECTION]:
+        for p in visible(files):
             _rel = p.relative_to(root)
             _bad = read_problem(p)
             if _bad:
@@ -352,7 +358,7 @@ def write_llms_txt(root: Path):
             continue
         lines.append(f"## {section}/")
         lines.append("")
-        for p in files[:PER_SECTION]:
+        for p in visible(files):
             _bad = read_problem(p)
             if _bad:
                 lines.append(f"- [{p.stem}]({p.relative_to(root)}) [not-read: {_bad}]")
@@ -430,13 +436,29 @@ def regenerate(root: Path, write: bool, heal: bool = False) -> int:
 #   history        WAS: <old value> UNTIL YYYY-MM-DD (src: <ref>)        -- date and source required
 # The marks are uppercase ASCII keywords so the grammar is the same in every language a wiki is
 # written in. Inline code spans and fenced blocks are skipped, so a page may quote the grammar.
-SRC_TOKEN_RE = re.compile(r"\(src:\s*[^()@\s][^()@]*?\s*(?:@\s*20\d{2}-\d{2}-\d{2}\s*)?\)")
+_DATE = r"20\d{2}-\d{2}-\d{2}"
+SRC_TOKEN_RE = re.compile(r"\(src:\s*[^()\s][^()]*?(?:\s+@\s*(" + _DATE + r"))?\s*\)")
 FACT_CONFLICT_RE = re.compile(r"\bCONFLICT:")
 WAS_RE = re.compile(r"\bWAS:")
-WAS_FORM_RE = re.compile(r"WAS:\s*\S.*?\s+UNTIL\s+20\d{2}-\d{2}-\d{2}\s*\(src:\s*[^()@\s][^()@]*?"
-                         r"\s*(?:@\s*20\d{2}-\d{2}-\d{2}\s*)?\)")
+WAS_FORM_RE = re.compile(r"WAS:\s*\S.*?\s+UNTIL\s+(" + _DATE + r")\s*\(src:\s*[^()\s][^()]*?"
+                         r"(?:\s+@\s*(" + _DATE + r"))?\s*\)")
 BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
-PER_FACT_RE = re.compile(r"^provenance:\s*[\"']?per-fact[\"']?\s*$")
+# Column 0 only (an indented line belongs to a block scalar, not a key); a trailing YAML comment is fine.
+PER_FACT_RE = re.compile(r"^provenance:\s*[\"']?per-fact[\"']?\s*(?:#.*)?$")
+CODE_SPAN_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
+FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+
+
+def _real_dates(*ds) -> bool:
+    try:
+        return all(date.fromisoformat(d) for d in ds if d)
+    except ValueError:
+        return False
+
+
+def _sources(s: str) -> list:
+    """Source tokens in s whose date, if any, is a real calendar date."""
+    return [m for m in SRC_TOKEN_RE.finditer(s) if _real_dates(m.group(1))]
 
 
 def lint_fact_lines(p: Path) -> tuple:
@@ -448,27 +470,31 @@ def lint_fact_lines(p: Path) -> tuple:
         end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
         if end is not None:
             body_from = end + 1
-            per_fact = any(PER_FACT_RE.match(ln.strip()) for ln in lines[1:end])
+            per_fact = any(PER_FACT_RE.match(ln.rstrip()) for ln in lines[1:end])
     issues, conflicts, fence = [], 0, None
     for n, raw in enumerate(lines[body_from:], body_from + 1):
-        st = raw.strip()
+        fm = FENCE_RE.match(raw)
         if fence:
-            if st.startswith(fence):
+            # CommonMark: a fence closes on the same character, at least as long, and nothing else
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence) \
+                    and not raw.strip()[len(fm.group(1)):].strip():
                 fence = None
             continue
-        if st.startswith("```") or st.startswith("~~~"):
-            fence = st[:3]
+        if fm:
+            fence = fm.group(1)
             continue
-        ln = re.sub(r"`[^`]*`", "", raw)
-        m = FACT_CONFLICT_RE.search(ln)
-        if m:
+        ln = CODE_SPAN_RE.sub("", raw)
+        cs = list(FACT_CONFLICT_RE.finditer(ln))
+        for i, m in enumerate(cs):
             conflicts += 1
-            if len(SRC_TOKEN_RE.findall(ln[m.end():])) < 2:
+            stop = cs[i + 1].start() if i + 1 < len(cs) else len(ln)
+            if len(_sources(ln[m.end():stop])) < 2:
                 issues.append(f"L{n}: conflict-needs-two-sources")
         for w in WAS_RE.finditer(ln):
-            if not WAS_FORM_RE.match(ln, w.start()):
+            wm = WAS_FORM_RE.match(ln, w.start())
+            if not (wm and _real_dates(wm.group(1), wm.group(2))):
                 issues.append(f"L{n}: was-needs-UNTIL-date-and-src")
-        if per_fact and BULLET_RE.match(ln) and not SRC_TOKEN_RE.search(ln):
+        if per_fact and BULLET_RE.match(ln) and not _sources(ln):
             issues.append(f"L{n}: fact-without-src")
     return issues, conflicts
 
