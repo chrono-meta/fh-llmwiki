@@ -165,3 +165,8 @@ the sim did not measure.
   `claude mcp add fh-llmwiki -- python3 <abs>/bin/fw_mcp.py <wiki_root>`
 
 See `SPEC.md` for the full contract.
+
+## Acknowledgements
+
+The fact-line marks and the not-read rule (SPEC §8, §5) were rebuilt for this format from ideas in
+Anthropic's `claude-quickstarts` knowledge-wiki example (MIT).

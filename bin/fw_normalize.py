@@ -81,14 +81,29 @@ def main():
     args = [pathlib.Path(a) for a in sys.argv[1:]]
     ROOT = _root_for(args[0] if args else pathlib.Path.cwd())
     files = args or list(_scan_root().rglob("*.md"))
-    changed = 0
+    changed, skipped = 0, []
     for f in files:
-        if not f.exists() or f.suffix != ".md": continue
-        src = f.read_text(encoding="utf-8")
+        # A file the caller named but that was not processed must be said out loud: a silent
+        # `continue` here printed "0 file(s) changed", which reads as "nothing needed normalizing".
+        if not f.is_file() or f.suffix != ".md":
+            skipped.append((f, "missing" if not f.exists() else "not a .md file"))
+            continue
+        try:
+            src = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            skipped.append((f, f"not read ({e.__class__.__name__})"))
+            continue
+        if "\x00" in src:  # same rule as fw.py: NUL bytes mean this is not markdown text (e.g. UTF-16)
+            skipped.append((f, "not read (NUL bytes)"))
+            continue
         out = normalize(src, f)
         if out != src:
             f.write_text(out, encoding="utf-8"); changed += 1; print(f"normalized: {f}")
-    print(f"-- normalize: {changed} file(s) changed --")
+    for f, why in skipped:
+        print(f"skipped: {f} -- {why}", file=sys.stderr)
+    print(f"-- normalize: {changed} file(s) changed · {len(skipped)} skipped --")
+    if skipped:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

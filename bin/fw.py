@@ -14,9 +14,9 @@ Design doctrine (FH, 2026-07-18):
 
 Subcommands:
   sync   [--write]   regenerate the AUTO-INDEX block (dry-run by default)
-  lint               frontmatter report (report-only, never rewrites)
+  lint               frontmatter + fact-line grammar report (report-only, never rewrites)
   heal   [--write]   collapse conflict markers / duplicate AUTO blocks, then sync
-  doctor             freshness + stale-pointer + closed-but-pointed report
+  doctor             freshness + stale-pointer + closed-but-pointed + not-read report
   check              exit 1 if AUTO block differs from a fresh regeneration
   review            list rule CANDIDATES in changed .md files (never blocks; rules in .fw-review.json)
 """
@@ -138,6 +138,57 @@ def frontmatter_date(p: Path) -> str | None:
     return m.group(1) if m else None
 
 
+# A file fw could not read must never look like a file that says nothing.
+#
+# Before this, an .md that could not be opened (a dangling link, a directory named x.md) or whose
+# bytes are not UTF-8 text (a UTF-16 or legacy-codepage export, a binary dropped in by mistake) was
+# read with errors="replace" or as zero lines, and then indexed like any other file: no description,
+# no status, counted by `lint` as "no-frontmatter". A reader of the index could not tell "this file
+# is empty" from "fw never read this file". The wiki looked complete while a document was missing.
+#
+# The rule: such a file stays visible (it is listed, marked ⚠not-read) and every command that vouches
+# for the wiki -- `sync`, `check`, `doctor` -- exits non-zero while it remains. fw does not guess the
+# encoding and does not drop the file: fixing it (convert, replace, remove) is the author's act.
+_READ_STATE: dict = {}
+
+
+def read_problem(p: Path) -> str:
+    """'' if p reads as UTF-8 text; 'unreadable' if it cannot be opened; 'undecodable' if its
+    bytes are not UTF-8 text (invalid UTF-8, or a NUL byte, which no markdown file holds)."""
+    key = str(p)
+    if key not in _READ_STATE:
+        try:
+            data = p.read_bytes()
+        except OSError:
+            _READ_STATE[key] = "unreadable"
+        else:
+            try:
+                data.decode("utf-8")
+                _READ_STATE[key] = "undecodable" if b"\x00" in data else ""
+            except UnicodeDecodeError:
+                _READ_STATE[key] = "undecodable"
+    return _READ_STATE[key]
+
+
+def not_read_files(root: Path) -> list:
+    return [(p, read_problem(p)) for s in sections(root) for p in collect(root, s) if read_problem(p)]
+
+
+def visible(files: list) -> list:
+    """The PER_SECTION newest, plus every not-read file beyond them. A not-read file that fell off
+    the recency cut would vanish from the index -- the very silence this rule exists to prevent."""
+    return files[:PER_SECTION] + [p for p in files[PER_SECTION:] if read_problem(p)]
+
+
+def report_not_read(root: Path, tag: str, items: list) -> None:
+    print(f"[{tag}] {len(items)} file(s) NOT READ -- listed as ⚠not-read, never as an ordinary entry; "
+          f"fix or remove them (fw does not guess an encoding):")
+    for p, why in items[:20]:
+        print(f"  {p.relative_to(root)}: {why}")
+    if len(items) > 20:
+        print(f"  ... {len(items) - 20} more")
+
+
 def head_lines(p: Path, n: int = 40):
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -249,14 +300,18 @@ def build_block(root: Path) -> str:
         if not files:
             continue
         out.append(f"\n### {section}/ — latest {min(PER_SECTION, len(files))} of {len(files)}")
-        for p in files[:PER_SECTION]:
+        for p in visible(files):
+            _rel = p.relative_to(root)
+            _bad = read_problem(p)
+            if _bad:
+                out.append(f"- [{p.stem}]({_rel}) ({file_date(p)}) ⚠not-read({_bad})")
+                continue
             lines = head_lines(p)
             desc = summary_of(lines)
             desc = (desc[:110] + "…") if len(desc) > 110 else desc
             closed = " ⛔closed" if CLOSED_RE.search("".join(lines)) else ""
             _st = status_of(lines)
             closed += f" ⚑{_st}" if _st and not closed else ""
-            _rel = p.relative_to(root)
             # 링크로 emit 한다. 백틱 경로는 옵시디언에서 그래프 엣지도 백링크도 안 만든다 —
             # 위키 홈이 고립 노드로 렌더된다. write_llms_txt 는 이미 링크 형태를 쓴다(일관성).
             out.append(f"- [{p.stem}]({_rel}) ({file_date(p)}){closed}{' — ' + desc if desc else ''}")
@@ -303,7 +358,11 @@ def write_llms_txt(root: Path):
             continue
         lines.append(f"## {section}/")
         lines.append("")
-        for p in files[:PER_SECTION]:
+        for p in visible(files):
+            _bad = read_problem(p)
+            if _bad:
+                lines.append(f"- [{p.stem}]({p.relative_to(root)}) [not-read: {_bad}]")
+                continue
             desc = summary_of(head_lines(p)) or p.stem
             # 같은 이유로 llms.txt 에도 상태를 싣는다. 읽는 면이 둘인데 한쪽만 고치면
             # 반쪽-픽스이고, 이 파일은 **에이전트가 읽는 면**이라 오히려 더 중요하다.
@@ -358,22 +417,119 @@ def regenerate(root: Path, write: bool, heal: bool = False) -> int:
     else:
         drift = (auto or "") != block
         print(f"[fw sync] DRY-RUN — drift vs current: {'YES' if drift else 'no'} (pass --write)")
-        if heal:
-            return 1 if drift else 0
+        if heal and drift:
+            return 1
+    bad = not_read_files(root)
+    if bad:
+        report_not_read(root, "fw sync", bad)
+        return 1
+    if heal and not write:
+        return 0
     return 2 if warn else 0
+
+
+# Fact-line grammar (SPEC §8). Three marks an author writes; fw checks that each mark carries what
+# makes it attributable. fw never decides which lines are facts, whether two values really
+# disagree, or which side of a CONFLICT is right -- those are judgments, and they stay with people.
+#   source token   (src: <ref>)  or  (src: <ref> @ YYYY-MM-DD)
+#   conflict       CONFLICT: <side A> (src: …) … <side B> (src: …)      -- two sources at least
+#   history        WAS: <old value> UNTIL YYYY-MM-DD (src: <ref>)        -- date and source required
+# The marks are uppercase ASCII keywords so the grammar is the same in every language a wiki is
+# written in. Inline code spans and fenced blocks are skipped, so a page may quote the grammar.
+_DATE = r"\d{4}-\d{2}-\d{2}"
+# <ref>: no parentheses, not starting with '@', and no free-standing " @ " inside it -- that is the
+# date separator, so "(src: ledger @ yesterday)" is a malformed token, not a ref with spaces.
+_REF = r"(?!@)(?:(?!\s@\s)[^()])+?"
+SRC_TOKEN_RE = re.compile(r"\(src:\s*" + _REF + r"(?:\s+@\s*(" + _DATE + r"))?\s*\)")
+FACT_CONFLICT_RE = re.compile(r"\bCONFLICT:")
+WAS_RE = re.compile(r"\bWAS:")
+WAS_FORM_RE = re.compile(r"WAS:\s*\S.*?\s+UNTIL\s+(" + _DATE + r")\s*\(src:\s*" + _REF +
+                         r"(?:\s+@\s*(" + _DATE + r"))?\s*\)")
+BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+# Column 0 only (an indented line belongs to a block scalar, not a key); a trailing YAML comment is fine.
+PER_FACT_RE = re.compile(r"^provenance:\s*[\"']?per-fact[\"']?\s*(?:#.*)?$")
+CODE_SPAN_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
+FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+
+
+def _real_dates(*ds) -> bool:
+    try:
+        return all(date.fromisoformat(d) for d in ds if d)
+    except ValueError:
+        return False
+
+
+def _sources(s: str) -> list:
+    """Source tokens in s whose date, if any, is a real calendar date."""
+    return [m for m in SRC_TOKEN_RE.finditer(s) if _real_dates(m.group(1))]
+
+
+def lint_fact_lines(p: Path) -> tuple:
+    """(issues, open_conflicts). issues = ["L<n>: <kind>", ...] for the marks that lack a part."""
+    text = p.read_bytes().decode("utf-8")
+    lines = text.split("\n")
+    body_from, per_fact = 0, False
+    if lines and lines[0].strip() == "---":
+        end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+        if end is not None:
+            body_from = end + 1
+            per_fact = any(PER_FACT_RE.match(ln.rstrip()) for ln in lines[1:end])
+    issues, conflicts, fence = [], 0, None
+    for n, raw in enumerate(lines[body_from:], body_from + 1):
+        fm = FENCE_RE.match(raw)
+        if fence:
+            # CommonMark: a fence closes on the same character, at least as long, and nothing else
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence) \
+                    and not raw.strip()[len(fm.group(1)):].strip():
+                fence = None
+            continue
+        if fm:
+            fence = fm.group(1)
+            continue
+        ln = CODE_SPAN_RE.sub("", raw)
+        cs = list(FACT_CONFLICT_RE.finditer(ln))
+        for i, m in enumerate(cs):
+            conflicts += 1
+            stop = cs[i + 1].start() if i + 1 < len(cs) else len(ln)
+            if len(_sources(ln[m.end():stop])) < 2:
+                issues.append(f"L{n}: conflict-needs-two-sources")
+        ws = list(WAS_RE.finditer(ln))
+        for i, w in enumerate(ws):
+            # each WAS must carry its own parts: a later clause on the line does not lend them
+            wm = WAS_FORM_RE.match(ln[:ws[i + 1].start()] if i + 1 < len(ws) else ln, w.start())
+            if not (wm and _real_dates(wm.group(1), wm.group(2))):
+                issues.append(f"L{n}: was-needs-UNTIL-date-and-src")
+        if per_fact and BULLET_RE.match(ln) and not _sources(ln):
+            issues.append(f"L{n}: fact-without-src")
+    return issues, conflicts
 
 
 def cmd_lint(root: Path) -> int:
     no_fm, issues_n = 0, 0
+    not_read, fact_files, fact_issues, conflicts = 0, 0, 0, 0
     for section in sections(root):
         for p in collect(root, section):
+            bad = read_problem(p)
+            if bad:
+                not_read += 1
+                print(f"  {p.relative_to(root)}: not-read({bad})")
+                continue
             issues = lint_frontmatter(head_lines(p))
             if issues == ["no-frontmatter"]:
                 no_fm += 1
             elif issues:
                 issues_n += 1
                 print(f"  {p.relative_to(root)}: {', '.join(issues)}")
+            f_issues, f_conf = lint_fact_lines(p)
+            conflicts += f_conf
+            if f_issues:
+                fact_files += 1
+                fact_issues += len(f_issues)
+                for i in f_issues[:20]:
+                    print(f"  {p.relative_to(root)}:{i}")
     print(f"[fw lint] no-frontmatter: {no_fm} · structural issues: {issues_n} (report-only)")
+    print(f"[fw lint] not-read: {not_read} · fact-line issues: {fact_issues} in {fact_files} file(s) · "
+          f"open CONFLICT lines: {conflicts} (report-only)")
     return 0
 
 
@@ -412,7 +568,10 @@ def cmd_doctor(root: Path) -> int:
         print(f"[fw doctor] {len(broken)} curated pointer(s) → missing files:")
         for b in broken[:15]:
             print(f"  {b}")
-    return 1 if (broken or orphan) else 0
+    bad = not_read_files(root)
+    if bad:
+        report_not_read(root, "fw doctor", bad)
+    return 1 if (broken or orphan or bad) else 0
 
 
 def cmd_check(root: Path) -> int:
@@ -438,6 +597,12 @@ def cmd_check(root: Path) -> int:
                   f"frontmatter) — mtime differs between clones, add a date to fix:")
             for f in mtime_files[:20]:
                 print(f"  {f}")
+        return 1
+    bad = not_read_files(root)
+    if bad:
+        # The block matches its regeneration, but it lists files fw could not read: a green
+        # check here would vouch for a wiki that is missing documents.
+        report_not_read(root, "fw check", bad)
         return 1
     print("[fw check] clean")
     return 0
@@ -501,8 +666,8 @@ USAGE = """fw — fh-llmwiki (formerly forge-wiki) index tool
 Subcommands
   sync    (default)  regenerate the AUTO-INDEX block from frontmatter + filename dates
   heal               same as sync, but also collapses duplicated/conflicted AUTO blocks
-  lint               check frontmatter (type + description required)
-  doctor             report wiki health
+  lint               check frontmatter, and the fact-line marks (src · CONFLICT · WAS) -- SPEC §8
+  doctor             report wiki health (non-zero while a file cannot be read)
   check              exit non-zero if the AUTO block is stale
   review [--base REF] [--files F...] [--json]
                      candidate findings from .fw-review.json rules (exit 0; 2 = config error)

@@ -23,6 +23,14 @@
       "glob": "**/entries/**",
       "markers": ["^#+ *(Procedure|Prompt)", "^You are"],
       "doc": "docs/rules/entries-are-facts.md"
+    },
+    {
+      "id": "R-per-fact-opt-in",
+      "kind": "required_line",
+      "glob": "**/facts/**",
+      "pattern": "^provenance: *per-fact",
+      "within": 10,
+      "doc": "docs/rules/fact-lines.md"
     }
   ]
 }
