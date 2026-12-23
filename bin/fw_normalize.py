@@ -6,7 +6,7 @@
     변환 불가한 것(dataview·canvas·블록ID)은 여기서 안 건드리고 lint 가 막는다.
 Usage: python3 scripts/wiki_normalize.py [files...]   (없으면 knowledge/ 전체)
 """
-import re, sys, pathlib
+import os, re, sys, pathlib
 
 # ⚠️ ROOT 는 __file__ 기준이면 안 된다 — 도구로 다른 위키에 돌릴 때 forge-wiki 자기 디렉터리를
 # 뒤지게 되어 링크 대상을 못 찾는다(실측 2026-07-21). 대상 파일에서 위로 올라가며 결정한다.
@@ -36,8 +36,8 @@ def find_target(stem, base):
     """[[note]] 의 note 를 실제 파일 경로로 해석. 못 찾으면 None (lint 가 잡게 둔다)."""
     for p in _scan_root().rglob("*.md"):
         if p.stem == stem:
-            try: return pathlib.Path(*([".."] * 0)).joinpath(p).relative_to(base.parent) if False else \
-                       pathlib.PurePosixPath(__import__("os").path.relpath(p, base.parent))
+            # A link target: `/` on Windows too. PurePosixPath() does not convert a backslash.
+            try: return os.path.relpath(p, base.parent).replace(os.sep, "/")
             except Exception: return None
     return None
 

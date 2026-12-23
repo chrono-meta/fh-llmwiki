@@ -301,7 +301,7 @@ def build_block(root: Path) -> str:
             continue
         out.append(f"\n### {section}/ — latest {min(PER_SECTION, len(files))} of {len(files)}")
         for p in visible(files):
-            _rel = p.relative_to(root)
+            _rel = p.relative_to(root).as_posix()  # a link target: `/` on Windows too
             _bad = read_problem(p)
             if _bad:
                 out.append(f"- [{p.stem}]({_rel}) ({file_date(p)}) ⚠not-read({_bad})")
@@ -361,14 +361,14 @@ def write_llms_txt(root: Path):
         for p in visible(files):
             _bad = read_problem(p)
             if _bad:
-                lines.append(f"- [{p.stem}]({p.relative_to(root)}) [not-read: {_bad}]")
+                lines.append(f"- [{p.stem}]({p.relative_to(root).as_posix()}) [not-read: {_bad}]")
                 continue
             desc = summary_of(head_lines(p)) or p.stem
             # 같은 이유로 llms.txt 에도 상태를 싣는다. 읽는 면이 둘인데 한쪽만 고치면
             # 반쪽-픽스이고, 이 파일은 **에이전트가 읽는 면**이라 오히려 더 중요하다.
             _st = status_of(head_lines(p))
             _mark = f" [{_st}]" if _st else ""
-            lines.append(f"- [{p.stem}]({p.relative_to(root)}){_mark}: {desc[:120]}")
+            lines.append(f"- [{p.stem}]({p.relative_to(root).as_posix()}){_mark}: {desc[:120]}")
         lines.append("")
     (root / "llms.txt").write_text("\n".join(lines), encoding="utf-8")
 
